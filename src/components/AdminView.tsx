@@ -57,6 +57,24 @@ function cloneData(source: PortfolioData): PortfolioData {
   return JSON.parse(JSON.stringify(source)) as PortfolioData;
 }
 
+interface AdminStatus {
+  environment: 'vercel' | 'local';
+  database: 'upstash-redis' | 'local-file' | 'unconfigured';
+  imageStorage: 'vercel-blob' | 'upstash-redis' | 'local-file' | 'unconfigured';
+  passcodeConfigured: boolean;
+  sessionSecretPersistent: boolean;
+}
+
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    if (!text) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
 const inputCls =
   'w-full px-3.5 py-2.5 text-sm bg-[#FAF9FC] border border-[#DDD6E8] text-[#211A2C] placeholder:text-[#8E849E] focus:outline-none focus:border-[#5B3E8E]';
 const labelCls = 'block text-xs font-semibold text-[#574E66] mb-1.5';
@@ -84,12 +102,36 @@ export function AdminView({
   const [selectedProjectId, setSelectedProjectId] = useState<string>(data.projects[0]?.id || '');
   const [selectedWorkId, setSelectedWorkId] = useState<string>(data.works[0]?.id || '');
   const [selectedInsightId, setSelectedInsightId] = useState<string>(data.insights[0]?.id || '');
+  const [serverStatus, setServerStatus] = useState<AdminStatus | null>(null);
 
   useEffect(() => {
     if (!isDirty) {
       setDraft(cloneData(data));
     }
   }, [data, isDirty]);
+
+  useEffect(() => {
+    if (!token) {
+      setServerStatus(null);
+      return;
+    }
+    let active = true;
+    fetch('/api/admin/status', {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then((res) => (res.ok ? parseJsonSafe<AdminStatus>(res) : null))
+      .then((status) => {
+        if (active && status) {
+          setServerStatus(status);
+        }
+      })
+      .catch(() => {
+        // Ignore status banner failures
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
 
   const monthlyTotals = useMemo(() => {
     const blog = draft.profile.monthlyOutputs.reduce((sum, item) => sum + (Number(item.blog) || 0), 0);
@@ -121,7 +163,13 @@ export function AdminView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: passcode.trim() })
       });
-      const payload = (await res.json()) as { token?: string; error?: string };
+      const payload = await parseJsonSafe<{ token?: string; error?: string }>(res);
+      if (!payload) {
+        setAuthError(
+          `서버 응답을 해석할 수 없습니다 (HTTP ${res.status}). API 함수와 Vercel 설정을 확인해 주세요.`
+        );
+        return;
+      }
       if (!res.ok || !payload.token) {
         setAuthError(payload.error || '인증에 실패했습니다.');
         return;
@@ -148,14 +196,17 @@ export function AdminView({
         },
         body: JSON.stringify(draft)
       });
-      const payload = (await res.json()) as PortfolioData & { error?: string };
+      const payload = await parseJsonSafe<PortfolioData & { error?: string }>(res);
       if (res.status === 401) {
         onLogout();
         setAuthError('세션이 만료되었습니다. 다시 로그인해 주세요.');
         return;
       }
-      if (!res.ok) {
-        setStatusMessage({ type: 'error', text: payload.error || '저장에 실패했습니다.' });
+      if (!res.ok || !payload || !payload.profile) {
+        setStatusMessage({
+          type: 'error',
+          text: payload?.error || `저장에 실패했습니다 (HTTP ${res.status}).`
+        });
         return;
       }
       onDataUpdated(payload);
@@ -178,11 +229,19 @@ export function AdminView({
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       });
-      if (!res.ok) {
-        setStatusMessage({ type: 'error', text: '초기 데이터 복원에 실패했습니다.' });
+      const restored = await parseJsonSafe<PortfolioData & { error?: string }>(res);
+      if (res.status === 401) {
+        onLogout();
+        setAuthError('세션이 만료되었습니다. 다시 로그인해 주세요.');
         return;
       }
-      const restored = (await res.json()) as PortfolioData;
+      if (!res.ok || !restored || !restored.profile) {
+        setStatusMessage({
+          type: 'error',
+          text: restored?.error || `초기 데이터 복원에 실패했습니다 (HTTP ${res.status}).`
+        });
+        return;
+      }
       onDataUpdated(restored);
       setDraft(cloneData(restored));
       setIsDirty(false);
@@ -280,6 +339,7 @@ export function AdminView({
       metricLabel: '주요 성과 지표',
       metricValue: '-',
       imageUrl: '',
+      imageUrls: [],
       background: '',
       goal: '',
       strategy: '',
@@ -311,6 +371,7 @@ export function AdminView({
       period: '2026.12',
       visualType: 'blog',
       imageUrl: '',
+      imageUrls: [],
       excerpt: '',
       outcome: ''
     };
@@ -425,6 +486,34 @@ export function AdminView({
           </button>
         </div>
       </div>
+
+      {serverStatus &&
+        serverStatus.environment === 'vercel' &&
+        (serverStatus.database === 'unconfigured' ||
+          serverStatus.imageStorage === 'unconfigured' ||
+          !serverStatus.sessionSecretPersistent) && (
+          <div
+            role="status"
+            className="px-4 py-3 text-xs border border-[#DDD6E8] bg-[#F2EFF7] text-[#211A2C] space-y-1 leading-relaxed"
+          >
+            <p className="font-semibold text-[#5B3E8E]">Vercel 영구 저장소 환경변수 설정 안내</p>
+            {serverStatus.database === 'unconfigured' && (
+              <p>
+                · 데이터베이스 미연결: Vercel Storage에서 Upstash Redis(KV)를 연결하면 변경 사항이 영구 저장됩니다.
+              </p>
+            )}
+            {serverStatus.imageStorage === 'unconfigured' && (
+              <p>
+                · 이미지 저장소 미연결: Vercel Blob(BLOB_READ_WRITE_TOKEN)을 연결하면 대용량 이미지도 영구 저장됩니다.
+              </p>
+            )}
+            {!serverStatus.sessionSecretPersistent && (
+              <p>
+                · 세션 키 권장: ADMIN_SESSION_SECRET 환경변수를 설정하면 배포 인스턴스가 바뀌어도 로그인 상태가 유지됩니다.
+              </p>
+            )}
+          </div>
+        )}
 
       {statusMessage && (
         <div

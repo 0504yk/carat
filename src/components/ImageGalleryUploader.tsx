@@ -86,9 +86,15 @@ export function ImageGalleryUploader({
           setUploadProgress('');
           return;
         }
-        const payload = (await res.json()) as { url?: string; error?: string };
-        if (!res.ok || !payload.url) {
-          errors.push(`${file.name}: ${payload.error || '업로드 실패'}`);
+        let payload: { url?: string; error?: string } | null = null;
+        try {
+          const text = await res.text();
+          payload = text ? (JSON.parse(text) as { url?: string; error?: string }) : null;
+        } catch {
+          payload = null;
+        }
+        if (!res.ok || !payload?.url) {
+          errors.push(`${file.name}: ${payload?.error || `업로드 실패 (HTTP ${res.status})`}`);
           continue;
         }
         uploadedUrls.push(payload.url);
